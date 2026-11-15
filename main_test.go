@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -260,6 +261,46 @@ func TestServerBlocksPrivateKey(t *testing.T) {
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("Expected %s to return 404, got %d", file, resp.StatusCode)
 		}
+	}
+}
+
+func TestServerBlocksPrivateKeyIndexes(t *testing.T) {
+	for _, keyName := range []string{"cert.key", "index.html"} {
+		t.Run(keyName, func(t *testing.T) {
+			root := t.TempDir()
+			keyPath := filepath.Join(root, keyName)
+			const secret = "private-key-test-marker"
+			if err := os.WriteFile(keyPath, []byte(secret), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if keyName != "index.html" {
+				if err := os.Symlink(keyName, filepath.Join(root, "index.html")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Mkdir(filepath.Join(root, "nested"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("../"+keyName, filepath.Join(root, "nested", "index.html")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(keyPath, filepath.Join(root, "hard-link")); err != nil {
+				t.Fatal(err)
+			}
+			_, address := startTestServer(t, &Config{Host: "127.0.0.1", Dir: root, SSLKey: keyPath}, false)
+			client := newTestClient(t, nil)
+			for _, route := range []string{"/", "/nested/", "/index.html", "/hard-link"} {
+				resp := getWithRetry(t, client, "http://"+address+route)
+				body, err := io.ReadAll(resp.Body)
+				closeResource(t, resp.Body, "HTTP response body")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(body), secret) {
+					t.Errorf("%s disclosed private key", route)
+				}
+			}
+		})
 	}
 }
 

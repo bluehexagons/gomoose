@@ -28,7 +28,7 @@ Run `gomoose -help` for all options.
 
 HTTPS is enabled by default. If no certificate files exist, a self-signed certificate is generated automatically. Place `cert.crt` and `cert.key` in the working directory or specify paths with `-cert` and `-key`.
 
-Certificate and key paths are resolved from the working directory. Private keys are never served when they are inside the configured content directory.
+Certificate and key paths are resolved from the working directory. The configured private key is blocked on every file open, including directory indexes and symlink or hard-link aliases inside the content directory.
 
 ## Development
 

@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math/big"
 	"net"
@@ -148,6 +149,36 @@ func generateSelfSignedCert() (certPEM, keyPEM []byte, err error) {
 	return certPEM, keyPEM, nil
 }
 
+// protectedFS applies key protection to every open, including FileServer's
+// implicit directory indexes. File identity also rejects hard links and keys
+// renamed after startup; os.Root continues to enforce directory containment.
+type protectedFS struct {
+	fs.FS
+	rootPath    string
+	blockedPath string
+	blockedInfo os.FileInfo
+}
+
+func (p protectedFS) Open(name string) (fs.File, error) {
+	if p.blockedPath != "" && samePath(filepath.Join(p.rootPath, filepath.FromSlash(name)), p.blockedPath) {
+		return nil, fs.ErrNotExist
+	}
+	file, err := p.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if p.blockedInfo != nil && os.SameFile(info, p.blockedInfo) {
+		_ = file.Close()
+		return nil, fs.ErrNotExist
+	}
+	return file, nil
+}
+
 func protectedFileHandler(handler http.Handler, blockedPath string, serverRoot string) http.Handler {
 	rootPath := canonicalPath(serverRoot)
 	blockedPath = canonicalPath(blockedPath)
@@ -228,15 +259,8 @@ func (s *Server) Run(ctx context.Context) error {
 			return fmt.Errorf("unable to resolve SSL key path %s: %w", s.config.SSLKey, err)
 		}
 		keyPath = canonicalPath(keyPath)
-		if pathWithin(rootPath, keyPath) {
-			s.blockedFile = keyPath
-		}
+		s.blockedFile = keyPath
 	}
-
-	// os.Root ensures every file open stays beneath rootPath, including when a
-	// symlink changes between request validation and the actual file open.
-	baseHandler := http.FileServerFS(root.FS())
-	handler := protectedFileHandler(baseHandler, s.blockedFile, rootPath)
 
 	var tlsConfig *tls.Config
 	if s.config.SSLPort > 0 {
@@ -245,6 +269,15 @@ func (s *Server) Run(ctx context.Context) error {
 			return err
 		}
 	}
+
+	blockedInfo, err := os.Stat(s.blockedFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("unable to inspect SSL key: %w", err)
+	}
+	// os.Root ensures every file open stays beneath rootPath, including when a
+	// symlink changes between request validation and the actual file open.
+	baseHandler := http.FileServerFS(protectedFS{FS: root.FS(), rootPath: rootPath, blockedPath: s.blockedFile, blockedInfo: blockedInfo})
+	handler := protectedFileHandler(baseHandler, s.blockedFile, rootPath)
 
 	var httpListener net.Listener
 	var tlsListener net.Listener
