@@ -55,3 +55,14 @@ existing loopback service through managed HTTPS. Keep host setup and TLS
 configuration out of project scripts. The
 [shared project standards](https://github.com/bluehexagons/basaltwater/blob/main/docs/agents/project-standards.md)
 also apply to agent work; native Go development remains independent.
+
+### GitHub Actions
+
+The Build workflow runs on pushes to `main` and through manual dispatch by a
+maintainer. The Release workflow runs on pushes of `v*` tags. Keep pull request
+triggers out of both workflows.
+
+In the repository's Actions settings, keep **Require approval for all external
+contributors** enabled. This also covers workflows introduced by a fork pull
+request. Leave those runs unapproved and use the local development checks above
+when reviewing a contribution.
