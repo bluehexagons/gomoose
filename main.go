@@ -309,7 +309,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	var wg sync.WaitGroup
-	errChan := make(chan error, 2)
+	serveResult := make(chan error, 2)
 	var httpServer *http.Server
 	var tlsServer *http.Server
 
@@ -328,9 +328,12 @@ func (s *Server) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errChan <- fmt.Errorf("%s server error: %w", protocol, err)
+			err := server.Serve(listener)
+			if errors.Is(err, http.ErrServerClosed) {
+				serveResult <- nil
+				return
 			}
+			serveResult <- fmt.Errorf("%s server error: %w", protocol, err)
 		}()
 	}
 	if httpServer != nil {
@@ -340,19 +343,17 @@ func (s *Server) Run(ctx context.Context) error {
 		serve(tlsServer, tlsListener, "HTTPS")
 	}
 
+	var runErr error
 	select {
 	case <-ctx.Done():
-		log.Println("Shutting down servers...")
-		s.Shutdown()
-	case err := <-errChan:
-		s.Shutdown()
-		wg.Wait()
-		return err
+	case runErr = <-serveResult:
 	}
 
+	log.Println("Shutting down servers...")
+	s.Shutdown()
 	wg.Wait()
 	log.Println("Done - exiting")
-	return nil
+	return runErr
 }
 
 func newHTTPServer(addr string, handler http.Handler, tlsConfig *tls.Config) *http.Server {

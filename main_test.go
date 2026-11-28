@@ -131,7 +131,7 @@ func TestServerRun(t *testing.T) {
 		SSLPort: 0,
 		Dir:     tmpDir,
 	}
-	_, address := startTestServer(t, config, false)
+	_, address, _ := startTestServer(t, config, false)
 	client := newTestClient(t, nil)
 
 	resp := getWithRetry(t, client, "http://"+address+"/index.html")
@@ -160,6 +160,19 @@ func TestServerRun(t *testing.T) {
 	closeResource(t, resp.Body, "HTTP response body")
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("Expected outside symlink status 404, got %d", resp.StatusCode)
+	}
+}
+
+func TestServerRunReturnsAfterShutdown(t *testing.T) {
+	config := &Config{Host: "127.0.0.1", Dir: t.TempDir()}
+	server, _, done := startTestServer(t, config, false)
+
+	server.Shutdown()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after Shutdown")
 	}
 }
 
@@ -205,7 +218,7 @@ func TestServerHTTPSWithGeneratedCert(t *testing.T) {
 		SSLCert: filepath.Join(tmpDir, "nonexistent.crt"),
 		SSLKey:  filepath.Join(tmpDir, "nonexistent.key"),
 	}
-	_, address := startTestServer(t, config, true)
+	_, address, _ := startTestServer(t, config, true)
 
 	// The server intentionally uses a generated self-signed certificate.
 	client := newTestClient(t, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test-only client
@@ -246,7 +259,7 @@ func TestServerBlocksPrivateKey(t *testing.T) {
 		SSLCert: certFile,
 		SSLKey:  keyFile,
 	}
-	_, address := startTestServer(t, config, false)
+	_, address, _ := startTestServer(t, config, false)
 	client := newTestClient(t, nil)
 
 	resp := getWithRetry(t, client, "http://"+address+"/regular.txt")
@@ -287,7 +300,7 @@ func TestServerBlocksPrivateKeyIndexes(t *testing.T) {
 			if err := os.Link(keyPath, filepath.Join(root, "hard-link")); err != nil {
 				t.Fatal(err)
 			}
-			_, address := startTestServer(t, &Config{Host: "127.0.0.1", Dir: root, SSLKey: keyPath}, false)
+			_, address, _ := startTestServer(t, &Config{Host: "127.0.0.1", Dir: root, SSLKey: keyPath}, false)
 			client := newTestClient(t, nil)
 			for _, route := range []string{"/", "/nested/", "/index.html", "/hard-link"} {
 				resp := getWithRetry(t, client, "http://"+address+route)
@@ -344,7 +357,7 @@ func TestWriteExclusiveFileDoesNotFollowSymlinks(t *testing.T) {
 	}
 }
 
-func startTestServer(t *testing.T, config *Config, secure bool) (*Server, string) {
+func startTestServer(t *testing.T, config *Config, secure bool) (*Server, string, <-chan struct{}) {
 	t.Helper()
 	server, err := NewServer(config)
 	if err != nil {
@@ -374,7 +387,7 @@ func startTestServer(t *testing.T, config *Config, secure bool) (*Server, string
 					t.Error("server did not shut down")
 				}
 			})
-			return server, address
+			return server, address, done
 		}
 		select {
 		case <-done:
