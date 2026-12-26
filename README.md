@@ -11,13 +11,20 @@ go install github.com/bluehexagons/gomoose@latest
 
 Or download from [Releases](https://github.com/bluehexagons/gomoose/releases).
 
+The current `main` branch includes the features documented below. Install it
+with this command.
+
+```bash
+go install github.com/bluehexagons/gomoose@main
+```
+
 ## Usage
 
 ```bash
 gomoose                    # Serve current directory on HTTP :80 and HTTPS :443
 gomoose ./site             # Serve a specific directory (or use -dir)
 gomoose -local             # Quick local preview on http://127.0.0.1:8080
-gomoose -local ./site      # Local preview of ./site on http://127.0.0.1:8080
+gomoose ./site -local      # Local preview of ./site on http://127.0.0.1:8080
 gomoose -local -nohttp     # Local HTTPS preview on https://127.0.0.1:8443
 gomoose -port 8080         # Custom HTTP port
 gomoose -sslport 0         # Disable HTTPS
@@ -26,7 +33,9 @@ gomoose -savekeys          # Save generated SSL certificates
 gomoose -version           # Print version
 ```
 
-`-sslhost` defaults to `-host` when unset. Run `gomoose -help` for all options.
+Flags can appear before or after the directory. Use `--` before a directory name
+that starts with `-`. `-sslhost` defaults to `-host` when unset. Run
+`gomoose -help` for all options.
 
 ## SSL
 

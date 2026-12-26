@@ -90,6 +90,26 @@ func TestConfigParseFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "flags on either side of directory",
+			args: []string{"-port=8080", "./site", "--local", "-port", "3000"},
+			check: func(c *Config) error {
+				if c.Host != "127.0.0.1" || c.Port != 3000 || c.SSLPort != 0 || c.Dir != "./site" {
+					return fmt.Errorf("got Host=%q Port=%d SSLPort=%d Dir=%q", c.Host, c.Port, c.SSLPort, c.Dir)
+				}
+				return nil
+			},
+		},
+		{
+			name: "flag value and directory beginning with a dash",
+			args: []string{"-cert", "-custom.crt", "--", "-site"},
+			check: func(c *Config) error {
+				if c.SSLCert != "-custom.crt" || c.Dir != "-site" {
+					return fmt.Errorf("got SSLCert=%q Dir=%q, want -custom.crt and -site", c.SSLCert, c.Dir)
+				}
+				return nil
+			},
+		},
+		{
 			name: "local preset with overrides",
 			args: []string{"-local", "-port", "3000", "-sslport", "8443", "-host", "::1"},
 			check: func(c *Config) error {
@@ -142,13 +162,23 @@ func TestConfigParseFlagsErrors(t *testing.T) {
 	}{
 		{
 			name:        "both dir flag and positional arg",
-			args:        []string{"-dir", "./a", "./b"},
+			args:        []string{"./b", "-dir", "./a"},
 			wantContain: "cannot specify both -dir and a positional directory argument",
 		},
 		{
-			name:        "flag after positional directory",
-			args:        []string{"./site", "-port", "8080"},
-			wantContain: "flags must come before the directory",
+			name:        "unknown flag after positional directory",
+			args:        []string{"./site", "-doesnotexist"},
+			wantContain: "flag provided but not defined: -doesnotexist",
+		},
+		{
+			name:        "missing flag value after positional directory",
+			args:        []string{"./site", "-port"},
+			wantContain: "flag needs an argument: -port",
+		},
+		{
+			name:        "extra positional argument after flag terminator",
+			args:        []string{"./site", "--", "-local"},
+			wantContain: "expected at most one directory",
 		},
 		{
 			name:        "extra positional arguments",
@@ -174,7 +204,7 @@ func TestConfigParseFlagsErrors(t *testing.T) {
 func TestRunMainHelpVersionAndErrors(t *testing.T) {
 	t.Run("help", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		if code := runMain([]string{"-help"}, &stdout, &stderr); code != 0 {
+		if code := runMain([]string{"./site", "-help"}, &stdout, &stderr); code != 0 {
 			t.Fatalf("exit code = %d, want 0", code)
 		}
 		if !strings.Contains(stdout.String(), "Usage: gomoose [flags] [dir]") {
@@ -349,6 +379,36 @@ func TestServerRunReturnsAfterShutdown(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after Shutdown")
+	}
+}
+
+func TestServerBindFailureDoesNotSaveKeys(t *testing.T) {
+	var lc net.ListenConfig
+	listener, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeResource(t, listener, "test listener") })
+
+	config := DefaultConfig()
+	config.Dir = t.TempDir()
+	config.Host = "127.0.0.1"
+	config.Port = 0
+	config.SSLPort = listener.Addr().(*net.TCPAddr).Port
+	config.SSLCert = filepath.Join(config.Dir, "cert.crt")
+	config.SSLKey = filepath.Join(config.Dir, "cert.key")
+	config.SaveKeys = true
+	server, err := NewServer(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Run(t.Context()); err == nil || !strings.Contains(err.Error(), "HTTPS listener error") {
+		t.Fatalf("Run() = %v, want HTTPS listener error", err)
+	}
+	for _, filename := range []string{config.SSLCert, config.SSLKey} {
+		if _, err := os.Stat(filename); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s = %v, want file to be absent", filename, err)
+		}
 	}
 }
 

@@ -99,7 +99,8 @@ func (c *Config) parseFlags(args []string, helpOutput io.Writer) error {
 		printUsage(helpOutput, fs)
 	}
 
-	if err := fs.Parse(args); err != nil {
+	options, positional := splitArgs(fs, args)
+	if err := fs.Parse(options); err != nil {
 		return err
 	}
 
@@ -124,7 +125,6 @@ func (c *Config) parseFlags(args []string, helpOutput io.Writer) error {
 		}
 	}
 
-	positional := fs.Args()
 	switch len(positional) {
 	case 0:
 	case 1:
@@ -133,19 +133,45 @@ func (c *Config) parseFlags(args []string, helpOutput io.Writer) error {
 		}
 		c.Dir = positional[0]
 	default:
-		if strings.HasPrefix(positional[1], "-") {
-			return fmt.Errorf("unexpected argument %q (flags must come before the directory)", positional[1])
-		}
 		return fmt.Errorf("unexpected arguments: %s (expected at most one directory)", strings.Join(positional[1:], " "))
 	}
 
 	return nil
 }
 
+// splitArgs lets flags and the directory appear in either order while
+// leaving flag syntax and value validation to FlagSet.Parse.
+func splitArgs(fs *flag.FlagSet, args []string) (options, positional []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return options, append(positional, args[i+1:]...)
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positional = append(positional, arg)
+			continue
+		}
+
+		options = append(options, arg)
+		name, _, inlineValue := strings.Cut(strings.TrimPrefix(arg[1:], "-"), "=")
+		option := fs.Lookup(name)
+		if option == nil || inlineValue || i+1 == len(args) {
+			continue
+		}
+		if boolean, ok := option.Value.(interface{ IsBoolFlag() bool }); ok && boolean.IsBoolFlag() {
+			continue
+		}
+		i++
+		options = append(options, args[i])
+	}
+	return options, positional
+}
+
 func printUsage(w io.Writer, fs *flag.FlagSet) {
 	_, _ = fmt.Fprintln(w, "Usage: gomoose [flags] [dir]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Serve static files from dir (default \".\") over HTTP and HTTPS.")
+	_, _ = fmt.Fprintln(w, "Flags can appear before or after dir. Use -- before a directory that starts with '-'.")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Flags:")
 	fs.SetOutput(w)
@@ -155,7 +181,7 @@ func printUsage(w io.Writer, fs *flag.FlagSet) {
 	_, _ = fmt.Fprintln(w, "Examples:")
 	_, _ = fmt.Fprintln(w, "  gomoose                    Serve current directory on HTTP :80 and HTTPS :443")
 	_, _ = fmt.Fprintln(w, "  gomoose -local             Serve current directory on http://127.0.0.1:8080")
-	_, _ = fmt.Fprintln(w, "  gomoose -local ./site      Serve ./site on http://127.0.0.1:8080")
+	_, _ = fmt.Fprintln(w, "  gomoose ./site -local      Serve ./site on http://127.0.0.1:8080")
 	_, _ = fmt.Fprintln(w, "  gomoose -local -nohttp     Serve current directory on https://127.0.0.1:8443")
 }
 
@@ -469,6 +495,27 @@ func (s *Server) Run(ctx context.Context) error {
 
 	log.Println("Serving", rootPath)
 
+	// Reserve all ports before TLS setup can write certificate files.
+	var lc net.ListenConfig
+	var httpListener net.Listener
+	var tlsListener net.Listener
+	if !s.config.NoHTTP {
+		addr := net.JoinHostPort(s.config.Host, strconv.Itoa(s.config.Port))
+		httpListener, err = lc.Listen(ctx, "tcp", addr)
+		if err != nil {
+			return listenError("HTTP", s.config.Port, err)
+		}
+		defer func() { _ = httpListener.Close() }()
+	}
+	if s.config.SSLPort > 0 {
+		addr := net.JoinHostPort(s.config.effectiveSSLHost(), strconv.Itoa(s.config.SSLPort))
+		tlsListener, err = lc.Listen(ctx, "tcp", addr)
+		if err != nil {
+			return listenError("HTTPS", s.config.SSLPort, err)
+		}
+		defer func() { _ = tlsListener.Close() }()
+	}
+
 	var tlsConfig *tls.Config
 	if s.config.SSLPort > 0 {
 		tlsConfig, err = s.loadTLSConfig()
@@ -496,35 +543,6 @@ func (s *Server) Run(ctx context.Context) error {
 	baseHandler := http.FileServerFS(protectedFS{FS: root.FS(), rootPath: rootPath, blockedPath: blockedPath, blockedInfo: blockedInfo})
 	handler := protectedFileHandler(baseHandler, blockedPath, rootPath)
 
-	var lc net.ListenConfig
-	var httpListener net.Listener
-	var tlsListener net.Listener
-	closeListeners := func() {
-		if httpListener != nil {
-			_ = httpListener.Close()
-		}
-		if tlsListener != nil {
-			_ = tlsListener.Close()
-		}
-	}
-
-	if !s.config.NoHTTP {
-		addr := net.JoinHostPort(s.config.Host, strconv.Itoa(s.config.Port))
-		httpListener, err = lc.Listen(ctx, "tcp", addr)
-		if err != nil {
-			return listenError("HTTP", s.config.Port, err)
-		}
-	}
-
-	if s.config.SSLPort > 0 {
-		addr := net.JoinHostPort(s.config.effectiveSSLHost(), strconv.Itoa(s.config.SSLPort))
-		tlsListener, err = lc.Listen(ctx, "tcp", addr)
-		if err != nil {
-			closeListeners()
-			return listenError("HTTPS", s.config.SSLPort, err)
-		}
-	}
-
 	var wg sync.WaitGroup
 	serveResult := make(chan error, 2)
 	var httpServer *http.Server
@@ -543,7 +561,6 @@ func (s *Server) Run(ctx context.Context) error {
 
 	serve := func(server *http.Server, listener net.Listener, protocol string, secure bool) {
 		wg.Go(func() {
-			defer func() { _ = listener.Close() }()
 			var err error
 			if secure {
 				err = server.ServeTLS(listener, "", "")
