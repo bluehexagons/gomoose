@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ import (
 	"syscall"
 	"time"
 )
+
+var version = ""
 
 type Config struct {
 	Host     string
@@ -41,10 +44,14 @@ type Config struct {
 	SSLCert  string
 	SSLKey   string
 	SaveKeys bool
+	Version  bool
 }
 
 const (
 	maxPort                 = 1<<16 - 1
+	defaultLocalHost        = "127.0.0.1"
+	defaultLocalPort        = 8080
+	defaultLocalSSLPort     = 8443
 	serverReadHeaderTimeout = 10 * time.Second
 	serverReadTimeout       = 30 * time.Second
 	serverWriteTimeout      = 30 * time.Second
@@ -67,17 +74,120 @@ func DefaultConfig() *Config {
 }
 
 func (c *Config) ParseFlags(args []string) error {
+	return c.parseFlags(args, io.Discard)
+}
+
+func (c *Config) parseFlags(args []string, helpOutput io.Writer) error {
+	if c == nil {
+		return errors.New("config is nil")
+	}
+	var local bool
 	fs := flag.NewFlagSet("gomoose", flag.ContinueOnError)
-	fs.StringVar(&c.Host, "host", c.Host, "HTTP host")
-	fs.StringVar(&c.SSLHost, "sslhost", c.SSLHost, "SSL host")
-	fs.IntVar(&c.Port, "port", c.Port, "HTTP port")
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&c.Host, "host", c.Host, "Host address to bind")
+	fs.StringVar(&c.SSLHost, "sslhost", c.SSLHost, "SSL host address (defaults to -host)")
+	fs.IntVar(&c.Port, "port", c.Port, "HTTP port (0 for random port)")
 	fs.IntVar(&c.SSLPort, "sslport", c.SSLPort, "SSL port (0 to disable)")
 	fs.BoolVar(&c.NoHTTP, "nohttp", c.NoHTTP, "Disable HTTP")
+	fs.BoolVar(&local, "local", false, "Bind 127.0.0.1:8080 without HTTPS unless overridden")
 	fs.StringVar(&c.SSLCert, "cert", c.SSLCert, "SSL certificate file")
 	fs.StringVar(&c.SSLKey, "key", c.SSLKey, "SSL key file")
 	fs.StringVar(&c.Dir, "dir", c.Dir, "Directory to serve")
-	fs.BoolVar(&c.SaveKeys, "savekeys", c.SaveKeys, "Save generated SSL files")
-	return fs.Parse(args)
+	fs.BoolVar(&c.SaveKeys, "savekeys", c.SaveKeys, "Save generated SSL certificate and key")
+	fs.BoolVar(&c.Version, "version", c.Version, "Print version and exit")
+	fs.Usage = func() {
+		printUsage(helpOutput, fs)
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
+	if local {
+		if !explicit["host"] {
+			c.Host = defaultLocalHost
+		}
+		if !explicit["port"] {
+			c.Port = defaultLocalPort
+		}
+		if !explicit["sslport"] {
+			if c.NoHTTP {
+				c.SSLPort = defaultLocalSSLPort
+			} else {
+				c.SSLPort = 0
+			}
+		}
+	}
+
+	positional := fs.Args()
+	switch len(positional) {
+	case 0:
+	case 1:
+		if explicit["dir"] {
+			return errors.New("cannot specify both -dir and a positional directory argument")
+		}
+		c.Dir = positional[0]
+	default:
+		if strings.HasPrefix(positional[1], "-") {
+			return fmt.Errorf("unexpected argument %q (flags must come before the directory)", positional[1])
+		}
+		return fmt.Errorf("unexpected arguments: %s (expected at most one directory)", strings.Join(positional[1:], " "))
+	}
+
+	return nil
+}
+
+func printUsage(w io.Writer, fs *flag.FlagSet) {
+	_, _ = fmt.Fprintln(w, "Usage: gomoose [flags] [dir]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Serve static files from dir (default \".\") over HTTP and HTTPS.")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Flags:")
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+	fs.SetOutput(io.Discard)
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Examples:")
+	_, _ = fmt.Fprintln(w, "  gomoose                    Serve current directory on HTTP :80 and HTTPS :443")
+	_, _ = fmt.Fprintln(w, "  gomoose -local             Serve current directory on http://127.0.0.1:8080")
+	_, _ = fmt.Fprintln(w, "  gomoose -local ./site      Serve ./site on http://127.0.0.1:8080")
+	_, _ = fmt.Fprintln(w, "  gomoose -local -nohttp     Serve current directory on https://127.0.0.1:8443")
+}
+
+func versionString() string {
+	if v := strings.TrimSpace(version); v != "" {
+		return "gomoose " + v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if info.Main.Version != "" && info.Main.Version != "(devel)" {
+			return "gomoose " + info.Main.Version
+		}
+		var rev string
+		var dirty bool
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				rev = setting.Value
+			case "vcs.modified":
+				dirty = setting.Value == "true"
+			}
+		}
+		if rev != "" {
+			if len(rev) > 7 {
+				rev = rev[:7]
+			}
+			if dirty {
+				return fmt.Sprintf("gomoose dev (%s-dirty)", rev)
+			}
+			return fmt.Sprintf("gomoose dev (%s)", rev)
+		}
+	}
+	return "gomoose dev"
 }
 
 func (c *Config) effectiveSSLHost() string {
@@ -402,7 +512,7 @@ func (s *Server) Run(ctx context.Context) error {
 		addr := net.JoinHostPort(s.config.Host, strconv.Itoa(s.config.Port))
 		httpListener, err = lc.Listen(ctx, "tcp", addr)
 		if err != nil {
-			return fmt.Errorf("HTTP listener error: %w", err)
+			return listenError("HTTP", s.config.Port, err)
 		}
 	}
 
@@ -411,7 +521,7 @@ func (s *Server) Run(ctx context.Context) error {
 		tlsListener, err = lc.Listen(ctx, "tcp", addr)
 		if err != nil {
 			closeListeners()
-			return fmt.Errorf("HTTPS listener error: %w", err)
+			return listenError("HTTPS", s.config.SSLPort, err)
 		}
 	}
 
@@ -422,11 +532,11 @@ func (s *Server) Run(ctx context.Context) error {
 
 	if httpListener != nil {
 		httpServer = newHTTPServer(httpListener.Addr().String(), handler, nil)
-		log.Printf("HTTP listening on %s", httpServer.Addr)
+		log.Printf("HTTP listening on %s", formatListenTarget("http", httpServer.Addr))
 	}
 	if tlsListener != nil {
 		tlsServer = newHTTPServer(tlsListener.Addr().String(), handler, tlsConfig)
-		log.Printf("HTTPS listening on %s", tlsServer.Addr)
+		log.Printf("HTTPS listening on %s", formatListenTarget("https", tlsServer.Addr))
 	}
 	s.setServers(httpServer, tlsServer)
 	defer s.clearServers()
@@ -465,6 +575,34 @@ func (s *Server) Run(ctx context.Context) error {
 	wg.Wait()
 	log.Println("Done - exiting")
 	return runErr
+}
+
+func formatListenTarget(scheme, addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	formatURL := func(h string) string {
+		defaultPort := (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
+		if defaultPort {
+			if strings.Contains(h, ":") {
+				return fmt.Sprintf("%s://[%s]", scheme, h)
+			}
+			return fmt.Sprintf("%s://%s", scheme, h)
+		}
+		return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(h, port))
+	}
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil && ip.IsUnspecified() {
+		return fmt.Sprintf("%s (%s)", addr, formatURL("localhost"))
+	}
+	return formatURL(host)
+}
+
+func listenError(protocol string, port int, err error) error {
+	if port > 0 && port < 1024 && errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("%s listener error: %w (privileged port %d requires elevated permissions; try -local or an unprivileged port)", protocol, err, port)
+	}
+	return fmt.Errorf("%s listener error: %w", protocol, err)
 }
 
 func newHTTPServer(addr string, handler http.Handler, tlsConfig *tls.Config) *http.Server {
@@ -661,23 +799,28 @@ func (s *Server) Shutdown() {
 }
 
 func main() {
-	os.Exit(runMain(os.Args[1:]))
+	os.Exit(runMain(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func runMain(args []string) int {
+func runMain(args []string, stdout, stderr io.Writer) int {
 	config := DefaultConfig()
-	if err := config.ParseFlags(args); err != nil {
+	if err := config.parseFlags(args, stdout); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		log.Println(err)
-		return 1
+		_, _ = fmt.Fprintf(stderr, "gomoose: %v\nRun 'gomoose -help' for usage.\n", err)
+		return 2
+	}
+
+	if config.Version {
+		_, _ = fmt.Fprintln(stdout, versionString())
+		return 0
 	}
 
 	server, err := NewServer(config)
 	if err != nil {
-		log.Println(err)
-		return 1
+		_, _ = fmt.Fprintf(stderr, "gomoose: %v\n", err)
+		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

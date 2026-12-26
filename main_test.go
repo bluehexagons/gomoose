@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -68,6 +69,56 @@ func TestConfigParseFlags(t *testing.T) {
 				return nil
 			},
 		},
+		{
+			name: "positional dir",
+			args: []string{"-port", "8080", "./public"},
+			check: func(c *Config) error {
+				if c.Port != 8080 || c.Dir != "./public" {
+					return fmt.Errorf("got Port=%d Dir=%q, want 8080 and ./public", c.Port, c.Dir)
+				}
+				return nil
+			},
+		},
+		{
+			name: "local preset",
+			args: []string{"-local", "./site"},
+			check: func(c *Config) error {
+				if c.Host != "127.0.0.1" || c.Port != 8080 || c.SSLPort != 0 || c.Dir != "./site" {
+					return fmt.Errorf("got Host=%q Port=%d SSLPort=%d Dir=%q", c.Host, c.Port, c.SSLPort, c.Dir)
+				}
+				return nil
+			},
+		},
+		{
+			name: "local preset with overrides",
+			args: []string{"-local", "-port", "3000", "-sslport", "8443", "-host", "::1"},
+			check: func(c *Config) error {
+				if c.Host != "::1" || c.Port != 3000 || c.SSLPort != 8443 {
+					return fmt.Errorf("got Host=%q Port=%d SSLPort=%d", c.Host, c.Port, c.SSLPort)
+				}
+				return nil
+			},
+		},
+		{
+			name: "local preset with nohttp enables local https port",
+			args: []string{"-local", "-nohttp"},
+			check: func(c *Config) error {
+				if c.Host != "127.0.0.1" || !c.NoHTTP || c.SSLPort != 8443 {
+					return fmt.Errorf("got Host=%q NoHTTP=%v SSLPort=%d", c.Host, c.NoHTTP, c.SSLPort)
+				}
+				return nil
+			},
+		},
+		{
+			name: "version flag",
+			args: []string{"-version"},
+			check: func(c *Config) error {
+				if !c.Version {
+					return fmt.Errorf("Version = false, want true")
+				}
+				return nil
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -80,6 +131,126 @@ func TestConfigParseFlags(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+func TestConfigParseFlagsErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		wantContain string
+	}{
+		{
+			name:        "both dir flag and positional arg",
+			args:        []string{"-dir", "./a", "./b"},
+			wantContain: "cannot specify both -dir and a positional directory argument",
+		},
+		{
+			name:        "flag after positional directory",
+			args:        []string{"./site", "-port", "8080"},
+			wantContain: "flags must come before the directory",
+		},
+		{
+			name:        "extra positional arguments",
+			args:        []string{"./a", "./b"},
+			wantContain: "expected at most one directory",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := DefaultConfig()
+			err := config.ParseFlags(tt.args)
+			if err == nil {
+				t.Fatal("ParseFlags() returned nil, want error")
+			}
+			if !strings.Contains(err.Error(), tt.wantContain) {
+				t.Fatalf("ParseFlags() error = %q, want substring %q", err.Error(), tt.wantContain)
+			}
+		})
+	}
+}
+
+func TestRunMainHelpVersionAndErrors(t *testing.T) {
+	t.Run("help", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runMain([]string{"-help"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if !strings.Contains(stdout.String(), "Usage: gomoose [flags] [dir]") {
+			t.Errorf("unexpected help output: %q", stdout.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("version", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runMain([]string{"-version"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if !strings.HasPrefix(stdout.String(), "gomoose ") {
+			t.Errorf("unexpected version output: %q", stdout.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("invalid flag", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runMain([]string{"-doesnotexist"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "Run 'gomoose -help' for usage.") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("invalid config", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runMain([]string{"-nohttp", "-sslport", "0"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+		if !strings.Contains(stderr.String(), "at least one server must be enabled") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+}
+
+func TestFormatListenTarget(t *testing.T) {
+	tests := []struct {
+		scheme string
+		addr   string
+		want   string
+	}{
+		{"http", "127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"http", "127.0.0.1:80", "http://127.0.0.1"},
+		{"https", "127.0.0.1:443", "https://127.0.0.1"},
+		{"https", "127.0.0.1:8443", "https://127.0.0.1:8443"},
+		{"http", "[::1]:8080", "http://[::1]:8080"},
+		{"http", "[::1]:80", "http://[::1]"},
+		{"http", "[::]:8080", "[::]:8080 (http://localhost:8080)"},
+		{"https", "[::]:443", "[::]:443 (https://localhost)"},
+		{"http", "0.0.0.0:80", "0.0.0.0:80 (http://localhost)"},
+	}
+
+	for _, tt := range tests {
+		if got := formatListenTarget(tt.scheme, tt.addr); got != tt.want {
+			t.Errorf("formatListenTarget(%q, %q) = %q, want %q", tt.scheme, tt.addr, got, tt.want)
+		}
+	}
+}
+
+func TestListenErrorPrivilegedPortHint(t *testing.T) {
+	err := listenError("HTTP", 80, fmt.Errorf("bind: %w", os.ErrPermission))
+	if !strings.Contains(err.Error(), "try -local") {
+		t.Errorf("privileged port error missing hint: %v", err)
+	}
+	unprivErr := listenError("HTTP", 8080, fmt.Errorf("bind: %w", os.ErrPermission))
+	if strings.Contains(unprivErr.Error(), "try -local") {
+		t.Errorf("unprivileged port error should not include privileged port hint: %v", unprivErr)
 	}
 }
 
