@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -91,6 +93,8 @@ func TestConfigValidation(t *testing.T) {
 		{name: "negative SSL port", config: Config{SSLPort: -1}},
 		{name: "SSL port too large", config: Config{SSLPort: 65536}},
 		{name: "no servers enabled", config: Config{NoHTTP: true}},
+		{name: "same port on default host", config: Config{Port: 8080, SSLPort: 8080, SSLCert: "cert", SSLKey: "key"}},
+		{name: "same port on inherited host", config: Config{Host: "127.0.0.1", Port: 8080, SSLPort: 8080, SSLCert: "cert", SSLKey: "key"}},
 		{name: "missing certificate path", config: Config{SSLPort: 443, SSLKey: "key"}},
 		{name: "missing key path", config: Config{SSLPort: 443, SSLCert: "cert"}},
 	}
@@ -135,24 +139,25 @@ func TestServerRun(t *testing.T) {
 	client := newTestClient(t, nil)
 
 	resp := getWithRetry(t, client, "http://"+address+"/index.html")
-	defer closeResource(t, resp.Body, "HTTP response body")
-
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode)
-	}
-
 	body, err := io.ReadAll(resp.Body)
+	closeResource(t, resp.Body, "HTTP response body")
 	if err != nil {
 		t.Fatalf("Failed to read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("Expected status 200, got %d", resp.StatusCode)
 	}
 	if string(body) != testContent {
 		t.Errorf("Expected body %q, got %q", testContent, string(body))
 	}
 
 	resp = getWithRetry(t, client, "http://"+address+"/inside-link")
-	defer closeResource(t, resp.Body, "HTTP symlink response body")
+	body, err = io.ReadAll(resp.Body)
+	closeResource(t, resp.Body, "HTTP symlink response body")
+	if err != nil {
+		t.Fatalf("Failed to read symlink body: %v", err)
+	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
 		t.Errorf("Expected inside symlink status 200, got %d with body %q", resp.StatusCode, body)
 	}
 
@@ -200,6 +205,31 @@ func TestGenerateSelfSignedCert(t *testing.T) {
 	}
 	if err := cert.VerifyHostname("127.0.0.1"); err != nil {
 		t.Errorf("generated certificate does not cover 127.0.0.1: %v", err)
+	}
+}
+
+func TestGenerateSelfSignedCertWithHosts(t *testing.T) {
+	certPEM, _, err := generateSelfSignedCert("192.0.2.10", "dev.example.test", "0.0.0.0", "::", "localhost")
+	if err != nil {
+		t.Fatalf("generateSelfSignedCert() error = %v", err)
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		t.Fatal("generated certificate is not PEM encoded")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("failed to parse generated certificate: %v", err)
+	}
+	for _, host := range []string{"localhost", "127.0.0.1", "::1", "192.0.2.10", "dev.example.test"} {
+		if err := cert.VerifyHostname(host); err != nil {
+			t.Errorf("generated certificate does not cover %s: %v", host, err)
+		}
+	}
+	for _, ip := range cert.IPAddresses {
+		if ip.IsUnspecified() {
+			t.Errorf("generated certificate included unspecified IP %v", ip)
+		}
 	}
 }
 
@@ -274,6 +304,184 @@ func TestServerBlocksPrivateKey(t *testing.T) {
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("Expected %s to return 404, got %d", file, resp.StatusCode)
 		}
+	}
+}
+
+func TestServerSSLHostInheritsHost(t *testing.T) {
+	tmpDir := t.TempDir()
+	config := &Config{
+		Host:    "127.0.0.1",
+		Port:    0,
+		SSLPort: freePort(t),
+		Dir:     tmpDir,
+		SSLCert: filepath.Join(tmpDir, "missing.crt"),
+		SSLKey:  filepath.Join(tmpDir, "missing.key"),
+	}
+	server, _, _ := startTestServer(t, config, true)
+	httpsAddr := server.serverAddress(true)
+	host, _, err := net.SplitHostPort(httpsAddr)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q) error = %v", httpsAddr, err)
+	}
+	if host != "127.0.0.1" {
+		t.Fatalf("HTTPS host = %q, want 127.0.0.1", host)
+	}
+}
+
+func TestServerHidesPrivateKeyFromDirectoryListing(t *testing.T) {
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "cert.key")
+	if err := os.WriteFile(keyPath, []byte("secret-key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "visible.txt"), []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(keyPath, filepath.Join(tmpDir, "key-symlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(keyPath, filepath.Join(tmpDir, "key-hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("key-hardlink", filepath.Join(tmpDir, "hardlink-symlink")); err != nil {
+		t.Fatal(err)
+	}
+
+	_, address, _ := startTestServer(t, &Config{Host: "127.0.0.1", Dir: tmpDir, SSLKey: keyPath}, false)
+	client := newTestClient(t, nil)
+
+	resp := getWithRetry(t, client, "http://"+address+"/")
+	body, err := io.ReadAll(resp.Body)
+	closeResource(t, resp.Body, "HTTP directory listing body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Expected directory listing status 200, got %d", resp.StatusCode)
+	}
+	listing := string(body)
+	if !strings.Contains(listing, "visible.txt") {
+		t.Errorf("directory listing missing visible.txt: %s", listing)
+	}
+	for _, hidden := range []string{"cert.key", "key-symlink", "key-hardlink", "hardlink-symlink"} {
+		if strings.Contains(listing, hidden) {
+			t.Errorf("directory listing leaked %s: %s", hidden, listing)
+		}
+	}
+}
+
+func TestProtectedDirReadDirChunked(t *testing.T) {
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "b-cert.key")
+	for _, name := range []string{"a.txt", "b-cert.key", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeResource(t, root, "os.Root")
+
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfs := protectedFS{
+		FS:          root.FS(),
+		rootPath:    canonicalPath(tmpDir),
+		blockedPath: canonicalPath(keyPath),
+		blockedInfo: keyInfo,
+	}
+	f, err := pfs.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeResource(t, f, "protected dir")
+
+	dir, ok := f.(fs.ReadDirFile)
+	if !ok {
+		t.Fatal("opened directory does not implement fs.ReadDirFile")
+	}
+	var names []string
+	for {
+		entries, err := dir.ReadDir(1)
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("ReadDir(1) error = %v", err)
+		}
+	}
+	if len(names) != 2 {
+		t.Fatalf("got entries %v, want 2 non-key entries", names)
+	}
+	for _, name := range names {
+		if name == "b-cert.key" {
+			t.Errorf("chunked ReadDir returned blocked key %q", name)
+		}
+	}
+}
+
+func TestServerSaveKeysBlocksSavedKeyInSymlinkedDir(t *testing.T) {
+	baseDir := t.TempDir()
+	realDir := filepath.Join(baseDir, "real")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(baseDir, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	certPath := filepath.Join(linkDir, "cert.crt")
+	keyPath := filepath.Join(linkDir, "cert.key")
+	config := &Config{
+		Host:     "127.0.0.1",
+		Port:     0,
+		SSLPort:  freePort(t),
+		Dir:      linkDir,
+		SSLCert:  certPath,
+		SSLKey:   keyPath,
+		SaveKeys: true,
+	}
+	_, address, _ := startTestServer(t, config, false)
+	client := newTestClient(t, nil)
+
+	resp := getWithRetry(t, client, "http://"+address+"/cert.key")
+	closeResource(t, resp.Body, "HTTP key response body")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("Expected saved cert.key to return 404, got %d", resp.StatusCode)
+	}
+
+	resp = getWithRetry(t, client, "http://"+address+"/")
+	body, err := io.ReadAll(resp.Body)
+	closeResource(t, resp.Body, "HTTP listing body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "cert.key") {
+		t.Errorf("directory listing leaked saved cert.key: %s", body)
+	}
+}
+
+func TestLoadTLSConfigSaveKeysCleansUpCertOnKeyFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	sharedPath := filepath.Join(tmpDir, "same.pem")
+	server := &Server{config: &Config{
+		SSLCert:  sharedPath,
+		SSLKey:   sharedPath,
+		SaveKeys: true,
+	}}
+	if _, err := server.loadTLSConfig(); err == nil {
+		t.Fatal("loadTLSConfig() succeeded when cert and key save paths collided")
+	}
+	if _, err := os.Stat(sharedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s to be cleaned up on save failure, stat err = %v", sharedPath, err)
 	}
 }
 
@@ -364,7 +572,7 @@ func startTestServer(t *testing.T, config *Config, secure bool) (*Server, string
 		t.Fatalf("NewServer() error = %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	var runErr error
 	go func() {
@@ -415,7 +623,11 @@ func getWithRetry(t *testing.T, client *http.Client, target string) *http.Respon
 	deadline := time.Now().Add(2 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		resp, err := client.Get(target)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(%s) failed: %v", target, err)
+		}
+		resp, err := client.Do(req)
 		if err == nil {
 			return resp
 		}
@@ -428,7 +640,8 @@ func getWithRetry(t *testing.T, client *http.Client, target string) *http.Respon
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	listener, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to reserve a test port: %v", err)
 	}

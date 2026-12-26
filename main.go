@@ -18,10 +18,13 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,11 +44,12 @@ type Config struct {
 }
 
 const (
-	maxPort             = 1<<16 - 1
-	serverReadTimeout   = 30 * time.Second
-	serverWriteTimeout  = 30 * time.Second
-	serverIdleTimeout   = 120 * time.Second
-	serverShutdownLimit = 30 * time.Second
+	maxPort                 = 1<<16 - 1
+	serverReadHeaderTimeout = 10 * time.Second
+	serverReadTimeout       = 30 * time.Second
+	serverWriteTimeout      = 30 * time.Second
+	serverIdleTimeout       = 120 * time.Second
+	serverShutdownLimit     = 30 * time.Second
 )
 
 func DefaultConfig() *Config {
@@ -76,6 +80,13 @@ func (c *Config) ParseFlags(args []string) error {
 	return fs.Parse(args)
 }
 
+func (c *Config) effectiveSSLHost() string {
+	if c.SSLHost != "" {
+		return c.SSLHost
+	}
+	return c.Host
+}
+
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config is nil")
@@ -89,6 +100,12 @@ func (c *Config) Validate() error {
 	if c.NoHTTP && c.SSLPort == 0 {
 		return errors.New("at least one server must be enabled")
 	}
+	if !c.NoHTTP && c.SSLPort > 0 && c.Port > 0 && c.Port == c.SSLPort && c.Host == c.effectiveSSLHost() {
+		if c.Host == "" {
+			return fmt.Errorf("HTTP and SSL cannot use the same port %d", c.Port)
+		}
+		return fmt.Errorf("HTTP and SSL cannot use the same port %d on host %q", c.Port, c.Host)
+	}
 	if c.SSLPort > 0 {
 		if strings.TrimSpace(c.SSLCert) == "" {
 			return errors.New("SSL certificate path cannot be empty")
@@ -101,15 +118,13 @@ func (c *Config) Validate() error {
 }
 
 type Server struct {
-	config      *Config
-	httpServer  *http.Server
-	tlsServer   *http.Server
-	tlsConfig   *tls.Config
-	blockedFile string
-	mu          sync.RWMutex
+	config     *Config
+	httpServer *http.Server
+	tlsServer  *http.Server
+	mu         sync.RWMutex
 }
 
-func generateSelfSignedCert() (certPEM, keyPEM []byte, err error) {
+func generateSelfSignedCert(hosts ...string) (certPEM, keyPEM []byte, err error) {
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
@@ -120,17 +135,38 @@ func generateSelfSignedCert() (certPEM, keyPEM []byte, err error) {
 		return nil, nil, fmt.Errorf("failed to generate serial number: %w", err)
 	}
 
+	dnsNames := []string{"localhost"}
+	ipAddresses := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	for _, host := range hosts {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			ip := net.IP(addr.Unmap().AsSlice())
+			if !ip.IsUnspecified() && !slices.ContainsFunc(ipAddresses, ip.Equal) {
+				ipAddresses = append(ipAddresses, ip)
+			}
+			continue
+		}
+		if !slices.ContainsFunc(dnsNames, func(existing string) bool {
+			return strings.EqualFold(existing, host)
+		}) {
+			dnsNames = append(dnsNames, host)
+		}
+	}
+
 	now := time.Now()
 	template := x509.Certificate{
 		SerialNumber:          serialNumber,
-		Subject:               pkix.Name{Organization: []string{"Gomoose"}},
+		Subject:               pkix.Name{CommonName: "localhost", Organization: []string{"Gomoose"}},
 		NotBefore:             now.Add(-time.Minute),
 		NotAfter:              now.Add(365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		DNSNames:              []string{"localhost"},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		DNSNames:              dnsNames,
+		IPAddresses:           ipAddresses,
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &privateKey.PublicKey, privateKey)
@@ -149,9 +185,10 @@ func generateSelfSignedCert() (certPEM, keyPEM []byte, err error) {
 	return certPEM, keyPEM, nil
 }
 
-// protectedFS applies key protection to every open, including FileServer's
-// implicit directory indexes. File identity also rejects hard links and keys
-// renamed after startup; os.Root continues to enforce directory containment.
+// protectedFS applies key protection to every open and directory listing,
+// including FileServer's implicit directory indexes. File identity also rejects
+// hard links and keys renamed after startup; os.Root continues to enforce
+// directory containment.
 type protectedFS struct {
 	fs.FS
 	rootPath    string
@@ -160,7 +197,8 @@ type protectedFS struct {
 }
 
 func (p protectedFS) Open(name string) (fs.File, error) {
-	if p.blockedPath != "" && samePath(filepath.Join(p.rootPath, filepath.FromSlash(name)), p.blockedPath) {
+	fullPath := filepath.Join(p.rootPath, filepath.FromSlash(name))
+	if p.blockedPath != "" && samePath(fullPath, p.blockedPath) {
 		return nil, fs.ErrNotExist
 	}
 	file, err := p.FS.Open(name)
@@ -176,7 +214,74 @@ func (p protectedFS) Open(name string) (fs.File, error) {
 		_ = file.Close()
 		return nil, fs.ErrNotExist
 	}
+	if info.IsDir() && (p.blockedPath != "" || p.blockedInfo != nil) {
+		if dir, ok := file.(fs.ReadDirFile); ok {
+			return &protectedDir{
+				ReadDirFile: dir,
+				fs:          p,
+				dirPath:     canonicalPath(fullPath),
+			}, nil
+		}
+	}
 	return file, nil
+}
+
+func (p protectedFS) isBlockedEntry(fullPath string, entry fs.DirEntry) bool {
+	if p.blockedPath != "" && samePath(fullPath, p.blockedPath) {
+		return true
+	}
+	if p.blockedInfo == nil {
+		return false
+	}
+	if entry.Type()&fs.ModeSymlink == 0 {
+		if info, err := entry.Info(); err == nil && os.SameFile(info, p.blockedInfo) {
+			return true
+		}
+		return false
+	}
+	if info, err := os.Stat(fullPath); err == nil && os.SameFile(info, p.blockedInfo) {
+		return true
+	}
+	return false
+}
+
+type protectedDir struct {
+	fs.ReadDirFile
+	fs      protectedFS
+	dirPath string
+}
+
+func (d *protectedDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	if n <= 0 {
+		entries, err := d.ReadDirFile.ReadDir(n)
+		return d.filter(entries), err
+	}
+	filtered := make([]fs.DirEntry, 0, n)
+	for len(filtered) < n {
+		entries, err := d.ReadDirFile.ReadDir(n - len(filtered))
+		filtered = append(filtered, d.filter(entries)...)
+		if err != nil {
+			if len(filtered) > 0 && errors.Is(err, io.EOF) {
+				return filtered, nil
+			}
+			return filtered, err
+		}
+		if len(entries) == 0 {
+			break
+		}
+	}
+	return filtered, nil
+}
+
+func (d *protectedDir) filter(entries []fs.DirEntry) []fs.DirEntry {
+	filtered := entries[:0]
+	for _, entry := range entries {
+		if d.fs.isBlockedEntry(filepath.Join(d.dirPath, entry.Name()), entry) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func protectedFileHandler(handler http.Handler, blockedPath string, serverRoot string) http.Handler {
@@ -212,7 +317,8 @@ func NewServer(config *Config) (*Server, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	return &Server{config: config}, nil
+	cfg := *config
+	return &Server{config: &cfg}, nil
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -253,15 +359,6 @@ func (s *Server) Run(ctx context.Context) error {
 
 	log.Println("Serving", rootPath)
 
-	if s.config.SSLKey != "" {
-		keyPath, err := filepath.Abs(s.config.SSLKey)
-		if err != nil {
-			return fmt.Errorf("unable to resolve SSL key path %s: %w", s.config.SSLKey, err)
-		}
-		keyPath = canonicalPath(keyPath)
-		s.blockedFile = keyPath
-	}
-
 	var tlsConfig *tls.Config
 	if s.config.SSLPort > 0 {
 		tlsConfig, err = s.loadTLSConfig()
@@ -270,15 +367,26 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 
-	blockedInfo, err := os.Stat(s.blockedFile)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("unable to inspect SSL key: %w", err)
+	var blockedPath string
+	var blockedInfo os.FileInfo
+	if s.config.SSLKey != "" {
+		keyPath, err := filepath.Abs(s.config.SSLKey)
+		if err != nil {
+			return fmt.Errorf("unable to resolve SSL key path %s: %w", s.config.SSLKey, err)
+		}
+		blockedPath = canonicalPath(keyPath)
+		blockedInfo, err = os.Stat(blockedPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("unable to inspect SSL key: %w", err)
+		}
 	}
+
 	// os.Root ensures every file open stays beneath rootPath, including when a
 	// symlink changes between request validation and the actual file open.
-	baseHandler := http.FileServerFS(protectedFS{FS: root.FS(), rootPath: rootPath, blockedPath: s.blockedFile, blockedInfo: blockedInfo})
-	handler := protectedFileHandler(baseHandler, s.blockedFile, rootPath)
+	baseHandler := http.FileServerFS(protectedFS{FS: root.FS(), rootPath: rootPath, blockedPath: blockedPath, blockedInfo: blockedInfo})
+	handler := protectedFileHandler(baseHandler, blockedPath, rootPath)
 
+	var lc net.ListenConfig
 	var httpListener net.Listener
 	var tlsListener net.Listener
 	closeListeners := func() {
@@ -291,21 +399,20 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	if !s.config.NoHTTP {
-		addr := net.JoinHostPort(s.config.Host, fmt.Sprintf("%d", s.config.Port))
-		httpListener, err = net.Listen("tcp", addr)
+		addr := net.JoinHostPort(s.config.Host, strconv.Itoa(s.config.Port))
+		httpListener, err = lc.Listen(ctx, "tcp", addr)
 		if err != nil {
 			return fmt.Errorf("HTTP listener error: %w", err)
 		}
 	}
 
 	if s.config.SSLPort > 0 {
-		addr := net.JoinHostPort(s.config.SSLHost, fmt.Sprintf("%d", s.config.SSLPort))
-		tlsListener, err = net.Listen("tcp", addr)
+		addr := net.JoinHostPort(s.config.effectiveSSLHost(), strconv.Itoa(s.config.SSLPort))
+		tlsListener, err = lc.Listen(ctx, "tcp", addr)
 		if err != nil {
 			closeListeners()
 			return fmt.Errorf("HTTPS listener error: %w", err)
 		}
-		tlsListener = tls.NewListener(tlsListener, tlsConfig)
 	}
 
 	var wg sync.WaitGroup
@@ -321,26 +428,30 @@ func (s *Server) Run(ctx context.Context) error {
 		tlsServer = newHTTPServer(tlsListener.Addr().String(), handler, tlsConfig)
 		log.Printf("HTTPS listening on %s", tlsServer.Addr)
 	}
-	s.setServers(httpServer, tlsServer, tlsConfig)
+	s.setServers(httpServer, tlsServer)
 	defer s.clearServers()
 
-	serve := func(server *http.Server, listener net.Listener, protocol string) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := server.Serve(listener)
+	serve := func(server *http.Server, listener net.Listener, protocol string, secure bool) {
+		wg.Go(func() {
+			defer func() { _ = listener.Close() }()
+			var err error
+			if secure {
+				err = server.ServeTLS(listener, "", "")
+			} else {
+				err = server.Serve(listener)
+			}
 			if errors.Is(err, http.ErrServerClosed) {
 				serveResult <- nil
 				return
 			}
 			serveResult <- fmt.Errorf("%s server error: %w", protocol, err)
-		}()
+		})
 	}
 	if httpServer != nil {
-		serve(httpServer, httpListener, "HTTP")
+		serve(httpServer, httpListener, "HTTP", false)
 	}
 	if tlsServer != nil {
-		serve(tlsServer, tlsListener, "HTTPS")
+		serve(tlsServer, tlsListener, "HTTPS", true)
 	}
 
 	var runErr error
@@ -361,7 +472,7 @@ func newHTTPServer(addr string, handler http.Handler, tlsConfig *tls.Config) *ht
 		Addr:              addr,
 		Handler:           handler,
 		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 		ReadTimeout:       serverReadTimeout,
 		WriteTimeout:      serverWriteTimeout,
 		IdleTimeout:       serverIdleTimeout,
@@ -404,17 +515,19 @@ func writeExclusiveFile(path string, data []byte, perm os.FileMode) (err error) 
 	return nil
 }
 
-func canonicalPath(path string) string {
-	if path == "" {
+func canonicalPath(p string) string {
+	if p == "" {
 		return ""
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
+	if absolute, err := filepath.Abs(p); err == nil {
+		p = absolute
 	}
-	if absolute, err := filepath.Abs(path); err == nil {
-		path = absolute
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	} else if resolvedDir, dirErr := filepath.EvalSymlinks(filepath.Dir(p)); dirErr == nil {
+		p = filepath.Join(resolvedDir, filepath.Base(p))
 	}
-	return filepath.Clean(path)
+	return filepath.Clean(p)
 }
 
 func pathWithin(root, candidate string) bool {
@@ -461,7 +574,7 @@ func (s *Server) loadTLSConfig() (*tls.Config, error) {
 	}
 
 	log.Println("Generating self-signed certificate...")
-	certPEM, keyPEM, err := generateSelfSignedCert()
+	certPEM, keyPEM, err := generateSelfSignedCert(s.config.effectiveSSLHost())
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate self-signed certificate: %w", err)
 	}
@@ -475,6 +588,7 @@ func (s *Server) loadTLSConfig() (*tls.Config, error) {
 			return nil, fmt.Errorf("failed to save certificate to %s: %w", certPath, err)
 		}
 		if err := writeExclusiveFile(keyPath, keyPEM, 0600); err != nil {
+			_ = os.Remove(certPath)
 			return nil, fmt.Errorf("failed to save key to %s: %w", keyPath, err)
 		}
 		log.Printf("Saved certificate to %s", certPath)
@@ -492,12 +606,11 @@ func newTLSConfig(cert tls.Certificate) *tls.Config {
 	}
 }
 
-func (s *Server) setServers(httpServer, tlsServer *http.Server, tlsConfig *tls.Config) {
+func (s *Server) setServers(httpServer, tlsServer *http.Server) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.httpServer = httpServer
 	s.tlsServer = tlsServer
-	s.tlsConfig = tlsConfig
 }
 
 func (s *Server) clearServers() {
@@ -505,7 +618,6 @@ func (s *Server) clearServers() {
 	defer s.mu.Unlock()
 	s.httpServer = nil
 	s.tlsServer = nil
-	s.tlsConfig = nil
 }
 
 func (s *Server) serverAddress(secure bool) string {
@@ -537,13 +649,11 @@ func (s *Server) Shutdown() {
 		if server == nil {
 			return
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if err := server.Shutdown(ctx); err != nil {
 				log.Printf("%s server shutdown error: %v", protocol, err)
 			}
-		}()
+		})
 	}
 	shutdown(httpServer, "HTTP")
 	shutdown(tlsServer, "HTTPS")
@@ -551,31 +661,31 @@ func (s *Server) Shutdown() {
 }
 
 func main() {
+	os.Exit(runMain(os.Args[1:]))
+}
+
+func runMain(args []string) int {
 	config := DefaultConfig()
-	if err := config.ParseFlags(os.Args[1:]); err != nil {
-		if err == flag.ErrHelp {
-			os.Exit(0)
+	if err := config.ParseFlags(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
 		}
-		log.Fatal(err)
+		log.Println(err)
+		return 1
 	}
 
 	server, err := NewServer(config)
 	if err != nil {
-		log.Fatal(err)
+		log.Println(err)
+		return 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigChan)
-	go func() {
-		<-sigChan
-		cancel()
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	if err := server.Run(ctx); err != nil {
-		log.Fatal(err)
+		log.Println(err)
+		return 1
 	}
+	return 0
 }
